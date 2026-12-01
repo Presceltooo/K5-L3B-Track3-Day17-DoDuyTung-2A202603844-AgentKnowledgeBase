@@ -13,6 +13,7 @@ until the evidence is sufficient or the step budget runs out.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from functools import lru_cache
 
@@ -84,8 +85,29 @@ def _context(evidence: dict[str, dict]) -> str:
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    # Part 3 — build the prompt (question, evidence, previous actions), call llm.chat with fast tier
+    hist_lines = [f"- {h.get('action')}({h.get('arg', '')}) -> missing: {h.get('missing', '')}" for h in history]
+    hist_str = "\n".join(hist_lines) if hist_lines else "(none)"
+    prompt = (
+        f"Question: {question}\n\n"
+        f"Previous actions:\n{hist_str}\n\n"
+        f"Evidence collected so far:\n{_context(evidence)}"
+    )
+    raw = llm.chat(prompt, system=JUDGE_SYSTEM, tier="fast", max_tokens=250)
+    fallback = {"sufficient": False, "missing": "", "action": "answer", "arg": ""}
+    data = llm.parse_json(raw, default=fallback)
+    if not isinstance(data, dict):
+        return fallback
+    sufficient = bool(data.get("sufficient", False))
+    action = str(data.get("action", "answer"))
+    if sufficient or action not in ("answer", "search", "open_page", "follow_links"):
+        action = "answer"
+    return {
+        "sufficient": sufficient,
+        "missing": str(data.get("missing", "")),
+        "action": action,
+        "arg": str(data.get("arg", "")),
+    }
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
@@ -98,8 +120,35 @@ def answer(question: str, max_steps: int = 4) -> dict:
     3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    # Part 3 — implement the loop described above
+    evidence: dict[str, dict] = {c["id"]: c for c in tool_search(question)}
+    trace: list[dict] = []
+    sufficient = False
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        trace.append(verdict)
+        sufficient = bool(verdict.get("sufficient", False))
+        action = verdict.get("action", "answer")
+        if action == "answer" or action not in TOOLS:
+            break
+        items = TOOLS[action](verdict.get("arg", ""))
+        new_items = [c for c in items if c["id"] not in evidence]
+        verdict["added"] = [c["id"] for c in new_items]
+        if not new_items:
+            break
+        for c in new_items:
+            evidence[c["id"]] = c
+    context = _context(evidence)
+    ans = generate(question, context)
+    pages = list(dict.fromkeys(c["slug"] for c in evidence.values()))
+    return {
+        "answer": ans,
+        "pages": pages,
+        "steps": len(trace),
+        "sufficient": sufficient,
+        "trace": trace,
+        "context_tokens": llm.approx_tokens(context),
+    }
 
 
 if __name__ == "__main__":
